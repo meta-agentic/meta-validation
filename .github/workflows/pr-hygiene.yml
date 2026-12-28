@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+name: pr-hygiene
+
+# Server-side gate for the PUBLIC-facing surfaces that commit-lint does not cover:
+#   - the pull-request TITLE and BODY, and the added lines of the diff (blocking, per-commit);
+#   - PR/issue COMMENT bodies (detect-and-hide — a comment is not a commit, so it cannot be a
+#     merge-blocking required check; the offending comment is minimized and a short note posted).
+# Both block two classes of leak into the public repo:
+#   - AI-attribution / agent markers (Co-Authored-By: Claude…, Claude-Session:, claude.ai/code,
+#     "generated/authored with Claude", anthropic.com, the robot emoji)
+#   - internal issue-tracker keys (matched by shape, not by a list of project codes — see the
+#     comment above has_internal_leak) and any hosted-tracker tenant host
+# commit-lint enforces the same on commit messages/authors; this closes the remaining gaps.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [main]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: write   # to hide a flagged comment and post a short note
+
+# The patterns, this repo's own project code and the excluded guard files are defined once, in
+# scripts/hygiene-patterns.sh, and sourced here, in commit-lint.yml and in the local hooks.
+
+jobs:
+  hygiene:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: PR text and diff must be neutral (no AI attribution, no internal keys)
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # The patterns are defined once, for every consumer (scripts/hygiene-patterns.sh).
+          . "$GITHUB_WORKSPACE/scripts/hygiene-patterns.sh" || { echo "::error::cannot read scripts/hygiene-patterns.sh"; exit 2; }
+          fail=0
+
+          # 1) PR title + body — the surface commit-lint cannot see.
+          text="$TITLE"$'\n'"$BODY"
+          if grep -qiE "$hygiene_ai_text" <<<"$text"; then
+            echo "::error::PR title/body carries an AI-attribution/agent marker — remove it (human-authored, neutral text only)."; fail=1
+          fi
+          if has_internal_leak "$text"; then
+            echo "::error::PR title/body carries an internal tracker key or a foreign project's ADR-<code>- prefix — keep public text neutral."; fail=1
+          fi
+
+          # 2) Added lines of the PR diff. The guard files themselves contain these patterns by
+          #    design, so they are excluded from the scan (hygiene_diff_excludes).
+          added=$(git diff --unified=0 "$BASE...$HEAD" -- . "${hygiene_diff_excludes[@]}" \
+                  | grep -E '^\+' | grep -vE '^\+\+\+' || true)
+          if grep -qiE "$hygiene_ai_text" <<<"$added"; then
+            echo "::error::A changed line adds an AI-attribution/agent marker — remove it."; fail=1
+          fi
+          if has_internal_leak "$added"; then
+            echo "::error::A changed line adds an internal tracker key or a foreign project's ADR-<code>- prefix — the public repo must stay neutral."; fail=1
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "pr-hygiene failed. See the errors above; scrub the offending text before merging."
+            exit 1
+          fi
+          echo "PR text and diff are neutral (no AI attribution, no internal keys)."
+
+  selftest:
+    # Runs the hook and both workflows' real scripts against seeded leaks and clean inputs, so a
+    # clause that silently stops matching fails here instead of waving leaks through.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Neutral-metadata regression cases
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+          bash scripts/test-neutral-metadata.sh
+
+  comment:
+    # A PR/issue comment is not a commit, so this cannot be a merge-blocking required check.
+    # Instead: detect a marker in the comment body and hide it (minimize) + post a short note.
+    # Skip the bot's own notes so it can never act on itself (no loop).
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.comment.user.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      # An issue_comment run checks out the default branch, so the patterns are main's, not a PR's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Hide a comment carrying an AI-attribution marker or internal key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.comment.body }}
+          NODE_ID: ${{ github.event.comment.node_id }}
+          HTML_URL: ${{ github.event.comment.html_url }}
+          ISSUE: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The patterns are defined once, for every consumer (scripts/hygiene-patterns.sh).
+          . "$GITHUB_WORKSPACE/scripts/hygiene-patterns.sh" || { echo "::error::cannot read scripts/hygiene-patterns.sh"; exit 2; }
+          if grep -qiE "$hygiene_ai_text" <<<"$BODY" || has_internal_leak "$BODY"; then
+            echo "Comment $HTML_URL matched a hygiene pattern — hiding it."
+            gh api graphql -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' -f id="$NODE_ID"
+            gh api "repos/$REPO/issues/$ISSUE/comments" \
+              -f body=":lock: A comment was auto-hidden by pr-hygiene: it contained an AI-attribution marker or an internal tracker key. Please repost with neutral, human-authored text."
+          else
+            echo "Comment is neutral."
+          fi

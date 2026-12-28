@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Local mirror of the server-side commit-lint + pr-hygiene gates: refuse to push commits whose
+# message, or whose added diff lines, carry AI-attribution markers or internal issue-tracker keys.
+# A message is held to commit-lint's clause and a diff to pr-hygiene's, from the same definitions.
+# The public repo stays neutral and human-authored. Activate once after cloning:
+#   git config core.hooksPath .githooks
+# (The same rules are enforced server-side, so this is a convenience that catches issues earlier.)
+set -uo pipefail
+
+# The patterns are defined once, in scripts/hygiene-patterns.sh, beside this hook's own checkout.
+# A missing file must stop the push, never wave it through.
+patterns="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/hygiene-patterns.sh"
+# shellcheck source=../scripts/hygiene-patterns.sh
+. "$patterns" || { echo "pre-push BLOCKED: cannot read $patterns" >&2; exit 2; }
+
+zero='0000000000000000000000000000000000000000'
+status=0
+
+while read -r _localref localsha _remoteref remotesha; do
+  [ "$localsha" = "$zero" ] && continue            # branch deletion — nothing to scan
+  if [ "$remotesha" = "$zero" ]; then              # new branch — scan since main
+    base=$(git merge-base origin/main "$localsha" 2>/dev/null || true)
+    range=${base:+$base..}$localsha
+  else
+    range="$remotesha..$localsha"
+  fi
+
+  if grep -qiE "$hygiene_ai_commit" <<<"$(git log --format='%B' "$range" 2>/dev/null)"; then
+    echo "pre-push BLOCKED: AI-attribution marker in a commit message ($range)." >&2
+    status=1
+  fi
+  if has_internal_leak "$(git log --format='%B' "$range" 2>/dev/null)"; then
+    echo "pre-push BLOCKED: internal tracker key or a foreign project's ADR-<code>- prefix in a commit message ($range)." >&2
+    status=1
+  fi
+
+  added=$(git diff --unified=0 "$range" -- . "${hygiene_diff_excludes[@]}" \
+          | grep -E '^\+' | grep -vE '^\+\+\+' || true)
+  if grep -qiE "$hygiene_ai_text" <<<"$added"; then
+    echo "pre-push BLOCKED: AI-attribution marker added in the diff ($range)." >&2
+    status=1
+  fi
+  if has_internal_leak "$added"; then
+    echo "pre-push BLOCKED: internal tracker key or a foreign project's ADR-<code>- prefix added in the diff ($range)." >&2
+    status=1
+  fi
+done
+
+if [ "$status" -ne 0 ]; then
+  echo "  The public repo must stay neutral: no AI attribution, no internal issue-tracker keys." >&2
+fi
+exit "$status"
