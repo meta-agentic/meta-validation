@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+# On every pull request to main and every push to main:
+#   - build and test the reactor on the lowest supported Java (17) and the newest LTS (25);
+#   - build the sample project against the freshly installed artifacts, following the README;
+#   - check that every file carries its licence header.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (JDK ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '25']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test
+        run: mvn -B -ntp clean install
+
+      - name: Build the sample project against the installed artifacts
+        run: mvn -B -ntp -f samples/lending-library/pom.xml clean verify
+
+      # Releases are built on the newest JDK, and the processor uses javac's own classes, which
+      # change between versions. So what this job built must also work on the oldest one.
+      - name: Set up JDK 17 beside it
+        if: matrix.java == '25'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build the sample project on JDK 17 with the artifacts built on JDK 25
+        if: matrix.java == '25'
+        run: mvn -B -ntp -f samples/lending-library/pom.xml clean verify
+
+  licence-headers:
+    name: licence headers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Every file names its licence
+        run: scripts/check-license-headers.sh
