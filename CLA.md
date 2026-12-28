@@ -3,8 +3,8 @@
 **Version 1.0 — 2026-06-24**
 
 Thank you for your interest in contributing to meta-validation
-(the "Project"), an open-source annotation processor that turns annotated
-Java types into an OWL model, maintained at
+(the "Project"), an open-source library that writes the checks for annotated
+Java types into their constructors, maintained at
 https://github.com/meta-agentic/meta-validation.
 
 This Contributor License Agreement ("Agreement") documents the rights
